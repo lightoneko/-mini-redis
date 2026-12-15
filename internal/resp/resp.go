@@ -54,6 +54,8 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 			return Value{}, err
 		}
 
+		value.Int = pInt
+
 		if pInt == -1 {
 			return value, nil
 		}
@@ -61,8 +63,6 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 		if pInt < -1 {
 			return Value{}, errors.New("invalid resp line")
 		}
-
-		value.Int = pInt
 
 		if value.Int+2 > MaxBulkSize {
 			return Value{}, errors.New("Bulk size too large")
@@ -208,4 +208,155 @@ func getArrayRESP(r *bufio.Reader) (Value, error) {
 	}
 
 	return value, nil
+}
+
+//---Write
+
+var crlf = []byte("\r\n")
+
+func WriteValue(w io.Writer, v Value) error {
+
+	switch v.Type {
+	case Array:
+		_, err := w.Write([]byte{'*'})
+		if err != nil {
+			return err
+		}
+
+		if v.IsNull {
+			_, err = w.Write([]byte("-1"))
+			if err != nil {
+				return err
+			}
+			_, err = w.Write(crlf)
+			if err != nil {
+				return err
+			}
+
+			return nil
+		}
+
+		str := strconv.FormatInt(int64(len(v.Array)), 10)
+
+		_, err = w.Write([]byte(str))
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		var i int64 = 0
+		len := int64(len(v.Array))
+		for ; i < len; i++ {
+			err := WriteValue(w, v.Array[i])
+			if err != nil {
+				return err
+			}
+		}
+
+		return nil
+	case BulkString:
+		_, err := w.Write([]byte{'$'})
+		if err != nil {
+			return err
+		}
+
+		if v.IsNull {
+			_, err = w.Write([]byte("-1"))
+			if err != nil {
+				return err
+			}
+			_, err = w.Write(crlf)
+			if err != nil {
+				return err
+			}
+
+			return nil
+		}
+
+		str := strconv.FormatInt(int64(len(v.Bulk)), 10)
+
+		_, err = w.Write([]byte(str))
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		_, err = w.Write(v.Bulk)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	case Error:
+		if bytes.IndexByte(v.Bulk, '\r') != -1 {
+			return errors.New("invalid resp line")
+		}
+		if bytes.IndexByte(v.Bulk, '\n') != -1 {
+			return errors.New("invalid resp line")
+		}
+
+		_, err := w.Write([]byte{'-'})
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(v.Bulk)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	case Integer:
+		str := strconv.FormatInt(v.Int, 10)
+		_, err := w.Write([]byte{':'})
+		if err != nil {
+			return err
+		}
+		_, err = w.Write([]byte(str))
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	case SimpleString:
+		if bytes.IndexByte(v.Bulk, '\r') != -1 {
+			return errors.New("invalid resp line")
+		}
+		if bytes.IndexByte(v.Bulk, '\n') != -1 {
+			return errors.New("invalid resp line")
+		}
+		_, err := w.Write([]byte{'+'})
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(v.Bulk)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(crlf)
+		if err != nil {
+			return err
+		}
+
+		return nil
+	default:
+		return errors.New("invalid resp type")
+	}
 }
