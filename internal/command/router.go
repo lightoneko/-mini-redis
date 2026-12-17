@@ -19,7 +19,7 @@ func (r *Router) PING(args [][]byte) resp.Value {
 	} else if len(args) == 1 {
 		return resp.Value{Type: resp.BulkString, Bulk: args[0]}
 	} else {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+		return wrongArgsErr("PING")
 	}
 }
 
@@ -27,13 +27,13 @@ func (r *Router) ECHO(args [][]byte) resp.Value {
 	if len(args) == 1 {
 		return resp.Value{Type: resp.BulkString, Bulk: args[0]}
 	} else {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+		return wrongArgsErr("ECHO")
 	}
 }
 
 func (r *Router) GET(args [][]byte) resp.Value {
 	if len(args) != 1 {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+		return wrongArgsErr("GET")
 	}
 
 	item, ok := r.s.Get(string(args[0]))
@@ -45,8 +45,11 @@ func (r *Router) GET(args [][]byte) resp.Value {
 }
 
 func (r *Router) SET(args [][]byte) resp.Value {
-	if len(args) != 2 {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+	if len(args) < 2 {
+		return wrongArgsErr("SET")
+	}
+	if len(args) > 2 {
+		return resp.Value{Type: resp.Error, Bulk: []byte("ERR syntax error")}
 	}
 
 	r.s.Set(string(args[0]), args[1])
@@ -56,7 +59,7 @@ func (r *Router) SET(args [][]byte) resp.Value {
 
 func (r *Router) DEL(args [][]byte) resp.Value {
 	if len(args) <= 0 {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+		return wrongArgsErr("DEL")
 	}
 
 	dst := bytesSliceToStrings(args)
@@ -68,7 +71,7 @@ func (r *Router) DEL(args [][]byte) resp.Value {
 
 func (r *Router) EXISTS(args [][]byte) resp.Value {
 	if len(args) <= 0 {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR command wrong number of arguments")}
+		return wrongArgsErr("EXISTS")
 	}
 
 	dst := bytesSliceToStrings(args)
@@ -121,7 +124,7 @@ func (r *Router) Execute(args [][]byte) resp.Value {
 
 	fn, ok := r.table[cmd]
 	if !ok {
-		return resp.Value{Type: resp.Error, Bulk: []byte("ERR unknown command")}
+		return unknownCmdErr(args)
 	}
 
 	return fn(args[1:])
@@ -133,4 +136,17 @@ func bytesSliceToStrings(src [][]byte) []string {
 		dst[i] = string(b)
 	}
 	return dst
+}
+
+func wrongArgsErr(cmd string) resp.Value {
+	return resp.Value{Type: resp.Error, Bulk: []byte("ERR wrong number of arguments for '" + strings.ToLower(cmd) + "' command")}
+}
+
+func unknownCmdErr(args [][]byte) resp.Value {
+	strErr := "ERR unknown command '" + string(args[0]) + "', with args beginning with: "
+	for i := 1; i < len(args); i++ {
+		strErr = strErr + "'" + string(args[i]) + "' "
+	}
+
+	return resp.Value{Type: resp.Error, Bulk: []byte(strErr)}
 }
