@@ -6,16 +6,19 @@ import (
 	"strings"
 )
 
+var okBytes = []byte("OK")
+var pongBytes = []byte("PONG")
+
 type CmdFunc func(args [][]byte) resp.Value
 
 type Router struct {
-	s     *store.Store
+	s     store.Store
 	table map[string]CmdFunc
 }
 
 func (r *Router) PING(args [][]byte) resp.Value {
 	if len(args) == 0 {
-		return resp.Value{Type: resp.SimpleString, Bulk: []byte("PONG")}
+		return resp.Value{Type: resp.SimpleString, Bulk: pongBytes}
 	} else if len(args) == 1 {
 		return resp.Value{Type: resp.BulkString, Bulk: args[0]}
 	} else {
@@ -54,7 +57,7 @@ func (r *Router) SET(args [][]byte) resp.Value {
 
 	r.s.Set(string(args[0]), args[1])
 
-	return resp.Value{Type: resp.SimpleString, Bulk: []byte("OK")}
+	return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
 }
 
 func (r *Router) DEL(args [][]byte) resp.Value {
@@ -86,14 +89,14 @@ func (r *Router) COMMAND(args [][]byte) resp.Value {
 }
 
 func (r *Router) CLIENT(args [][]byte) resp.Value {
-	return resp.Value{Type: resp.SimpleString, Bulk: []byte("OK")}
+	return resp.Value{Type: resp.SimpleString, Bulk: okBytes}
 }
 
 func (r *Router) CONFIG(args [][]byte) resp.Value {
 	return resp.Value{Type: resp.Array}
 }
 
-func NewRouter(s *store.Store) *Router {
+func NewRouter(s store.Store) *Router {
 	r := Router{
 		s:     s,
 		table: make(map[string]CmdFunc),

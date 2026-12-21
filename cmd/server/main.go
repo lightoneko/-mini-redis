@@ -7,8 +7,11 @@ import (
 	"mini-redis/internal/command"
 	"mini-redis/internal/server"
 	store "mini-redis/internal/store"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 	"time"
 )
@@ -17,7 +20,18 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	st := store.NewSingleMapStore()
+	pprofAddr := os.Getenv("PPROF_ADDR")
+	if pprofAddr != "" {
+		runtime.SetMutexProfileFraction(1)
+		go func() {
+			err := http.ListenAndServe(pprofAddr, nil)
+			if err != nil {
+				log.Printf("pprof error : %v", err)
+			}
+		}()
+	}
+
+	st := store.NewShardedStore()
 	router := command.NewRouter(st)
 
 	srv := server.NewServer(":6380", router.Execute)

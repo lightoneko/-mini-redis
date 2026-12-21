@@ -2,3 +2,4 @@
 bin/
 *.prof
 *.out
+profiles/

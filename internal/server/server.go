@@ -9,6 +9,7 @@ import (
 	"mini-redis/internal/resp"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,7 +19,7 @@ type Server struct {
 	addr        string
 	handler     Handler
 	IdleTimeout time.Duration //temp upper
-	isClosed    bool
+	isClosed    atomic.Bool
 	conns       map[net.Conn]struct{}
 	mu          sync.Mutex
 	ln          net.Listener
@@ -55,7 +56,7 @@ func (s *Server) Serve(ln net.Listener) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		if s.isClosed {
+		if s.isClosed.Load() {
 			return ErrServerClosed
 		}
 
@@ -70,7 +71,7 @@ func (s *Server) Serve(ln net.Listener) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if s.isServerClosed() {
+			if s.isClosed.Load() {
 				return ErrServerClosed
 			}
 			return err
@@ -80,7 +81,7 @@ func (s *Server) Serve(ln net.Listener) error {
 			s.mu.Lock()
 			defer s.mu.Unlock()
 
-			if s.isClosed {
+			if s.isClosed.Load() {
 				_ = conn.Close()
 				return ErrServerClosed
 			}
@@ -118,11 +119,11 @@ func (s *Server) handleConn(conn net.Conn) {
 	countFlush := 0
 
 	for {
-		if s.isServerClosed() {
+		if s.isClosed.Load() {
 			return
 		}
 
-		if s.IdleTimeout > 0 {
+		if s.IdleTimeout > 0 && (reader.Buffered() == 0 || countFlush == 0) {
 			conn.SetReadDeadline(time.Now().Add(s.IdleTimeout))
 		}
 		v, err := resp.ReadValue(reader)
@@ -206,7 +207,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
-		s.isClosed = true
+		s.isClosed.Store(true)
 
 		if s.ln != nil {
 			err := s.ln.Close()
@@ -255,11 +256,4 @@ func (s *Server) Shutdown(ctx context.Context) error {
 			return ctx.Err()
 		}
 	}
-}
-
-func (s *Server) isServerClosed() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	return s.isClosed
 }
