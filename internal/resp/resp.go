@@ -138,6 +138,9 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 			if err != nil {
 				if errors.Is(err, bufio.ErrBufferFull) {
 					full = append(full, line...)
+					if int64(len(full)) > MaxBulkSize {
+						return nil, errors.New("line too large")
+					}
 					continue
 				}
 				if errors.Is(err, io.EOF) {
@@ -148,7 +151,7 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 
 			full = append(full, line...)
 			if int64(len(full)) > MaxBulkSize {
-				return nil, errors.New("line too large") }
+				return nil, errors.New("line too large")
 			}
 			break
 		}
