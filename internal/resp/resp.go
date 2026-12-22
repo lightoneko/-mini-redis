@@ -91,7 +91,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 			return Value{}, errors.New("invalid resp line")
 		}
 
-		value.Bulk = line
+		value.Bulk = bytes.Clone(line)
 
 		return value, nil
 	case Integer:
@@ -120,7 +120,7 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 			return Value{}, errors.New("invalid resp line")
 		}
 
-		value.Bulk = line
+		value.Bulk = bytes.Clone(line)
 
 		return value, nil
 	default:
@@ -129,7 +129,32 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 }
 
 func readLine(r *bufio.Reader) ([]byte, error) {
-	line, err := r.ReadBytes('\n')
+	line, err := r.ReadSlice('\n')
+	if errors.Is(err, bufio.ErrBufferFull) {
+		full := bytes.Clone(line)
+
+		for errors.Is(err, bufio.ErrBufferFull) {
+			line, err = r.ReadSlice('\n')
+			if err != nil {
+				if errors.Is(err, bufio.ErrBufferFull) {
+					full = append(full, line...)
+					continue
+				}
+				if errors.Is(err, io.EOF) {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return nil, err
+			}
+
+			full = append(full, line...)
+			if int64(len(full)) > MaxBulkSize {
+				return nil, errors.New("line too large") }
+			}
+			break
+		}
+
+		line = full
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil, io.ErrUnexpectedEOF
@@ -213,22 +238,29 @@ func getArrayRESP(r *bufio.Reader) (Value, error) {
 //---Write
 
 var crlf = []byte("\r\n")
+var nullBulk = []byte("$-1\r\n")
+var nullArray = []byte("*-1\r\n")
 
 func WriteValue(w io.Writer, v Value) error {
+	if bw, ok := w.(*bufio.Writer); ok {
+		return WriteValueBufio(bw, v)
+	}
+
+	bw := bufio.NewWriter(w)
+	if err := WriteValueBufio(bw, v); err != nil {
+		return err
+	}
+
+	return bw.Flush()
+}
+
+func WriteValueBufio(w *bufio.Writer, v Value) error {
+	var bufWriteArgs [32]byte
 
 	switch v.Type {
 	case Array:
-		_, err := w.Write([]byte{'*'})
-		if err != nil {
-			return err
-		}
-
 		if v.IsNull {
-			_, err = w.Write([]byte("-1"))
-			if err != nil {
-				return err
-			}
-			_, err = w.Write(crlf)
+			_, err := w.Write(nullArray)
 			if err != nil {
 				return err
 			}
@@ -236,13 +268,22 @@ func WriteValue(w io.Writer, v Value) error {
 			return nil
 		}
 
-		str := strconv.FormatInt(int64(len(v.Array)), 10)
+		b := bufWriteArgs[:0]
 
-		_, err = w.Write([]byte(str))
-		if err != nil {
-			return err
+		b = append(b, '*')
+
+		pInt := len(v.Array)
+
+		b = strconv.AppendInt(b, int64(pInt), 10)
+
+		b = append(b, crlf...)
+
+		var err error
+
+		for _, c := range b {
+			err = w.WriteByte(c)
 		}
-		_, err = w.Write(crlf)
+
 		if err != nil {
 			return err
 		}
@@ -250,7 +291,7 @@ func WriteValue(w io.Writer, v Value) error {
 		var i int64 = 0
 		len := int64(len(v.Array))
 		for ; i < len; i++ {
-			err := WriteValue(w, v.Array[i])
+			err := WriteValueBufio(w, v.Array[i])
 			if err != nil {
 				return err
 			}
@@ -258,17 +299,8 @@ func WriteValue(w io.Writer, v Value) error {
 
 		return nil
 	case BulkString:
-		_, err := w.Write([]byte{'$'})
-		if err != nil {
-			return err
-		}
-
 		if v.IsNull {
-			_, err = w.Write([]byte("-1"))
-			if err != nil {
-				return err
-			}
-			_, err = w.Write(crlf)
+			_, err := w.Write(nullBulk)
 			if err != nil {
 				return err
 			}
@@ -276,13 +308,22 @@ func WriteValue(w io.Writer, v Value) error {
 			return nil
 		}
 
-		str := strconv.FormatInt(int64(len(v.Bulk)), 10)
+		b := bufWriteArgs[:0]
 
-		_, err = w.Write([]byte(str))
-		if err != nil {
-			return err
+		b = append(b, '$')
+
+		pInt := len(v.Bulk)
+
+		b = strconv.AppendInt(b, int64(pInt), 10)
+
+		b = append(b, crlf...)
+
+		var err error
+
+		for _, c := range b {
+			err = w.WriteByte(c)
 		}
-		_, err = w.Write(crlf)
+
 		if err != nil {
 			return err
 		}
@@ -291,6 +332,7 @@ func WriteValue(w io.Writer, v Value) error {
 		if err != nil {
 			return err
 		}
+
 		_, err = w.Write(crlf)
 		if err != nil {
 			return err
@@ -305,7 +347,7 @@ func WriteValue(w io.Writer, v Value) error {
 			return errors.New("invalid resp line")
 		}
 
-		_, err := w.Write([]byte{'-'})
+		err := w.WriteByte('-')
 		if err != nil {
 			return err
 		}
@@ -320,15 +362,21 @@ func WriteValue(w io.Writer, v Value) error {
 
 		return nil
 	case Integer:
-		str := strconv.FormatInt(v.Int, 10)
-		_, err := w.Write([]byte{':'})
-		if err != nil {
-			return err
+		b := bufWriteArgs[:0]
+
+		b = append(b, ':')
+
+		b = strconv.AppendInt(b, v.Int, 10)
+
+		var err error
+
+		for _, c := range b {
+			err = w.WriteByte(c)
+			if err != nil {
+				return err
+			}
 		}
-		_, err = w.Write([]byte(str))
-		if err != nil {
-			return err
-		}
+
 		_, err = w.Write(crlf)
 		if err != nil {
 			return err
@@ -342,7 +390,7 @@ func WriteValue(w io.Writer, v Value) error {
 		if bytes.IndexByte(v.Bulk, '\n') != -1 {
 			return errors.New("invalid resp line")
 		}
-		_, err := w.Write([]byte{'+'})
+		err := w.WriteByte('+')
 		if err != nil {
 			return err
 		}

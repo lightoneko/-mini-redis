@@ -46,3 +46,20 @@ redis-benchmark -h 127.0.0.1 -p 6380 -t set,get -n 1000000 -c 50 -P 16 -r 10000 
 还有部分性能问题出现在string()、cloneByte、extractArgs、Readvalue的函数上 高频地分配小对象 触发Go GC抖动，导致P99尾延迟比真Redis高5~13倍
 
 当然还存在实验局限 同机运行client和server抢CPU 纯 String 子集（尚未含 TTL/LRU/AOF 开销）+ WSL2 非物理 Linux 服务器
+
+
+---
+
+已经改成ShardedMap实现分片锁
+
+修改了一些分配临时对象的函数 变成0 allics的操作
+
+| 指标 (`-c 50 -r 10000 -d 64`) | `v0` 基线 | `v1` 优化后 | 实测变化 | 对比真 Redis 7 |
+| --- | ---: | ---: | ---: | ---: |
+| Pipeline `-P 16` `SET` | 107.1w / P50 `0.511ms` / P99 `2.73ms` | 172.1w / P50 `0.207ms` / P99 `2.74ms` | QPS +60.8%，P50 -59.5% | 达真 Redis 7 的 97.1% |
+| Pipeline `-P 16` `GET` | 162.9w / P50 `0.207ms` / P99 `4.14ms` | 193.4w / P50 `0.175ms` / P99 `3.18ms` | QPS +18.8%，P99 -23.4% | 达真 Redis 7 的 87.2% |
+| 逐条 `SET` / `GET` | 15.2w / 15.5w（P50 `0.127/0.119ms`） | 16.3w / 17.0w（P50 `0.111ms`） | QPS +7.5%～+9.3% | P50 追平真 Redis 7 |
+| 用户态锁争抢占比（`mutex`） | 25.05%（`Store.Set` 占 24.87%） | 1.26% | 业务锁争抢几乎清零 | — |
+| 单命令堆分配（`alloc_objects`） | 6.85 次/命令 | 4.66 次/命令 | -32%（`extractArgs`/`ReadBytes`/`WriteValue` 全归零） | — |
+| `WriteValue` 微基准 | 32~33 B/op, 1~2 allocs/op | 0 B/op, 0 allocs/op | 100% 零堆分配 | — |
+

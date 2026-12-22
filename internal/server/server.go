@@ -118,6 +118,8 @@ func (s *Server) handleConn(conn net.Conn) {
 
 	countFlush := 0
 
+	argsBuf := make([][]byte, 0, 8)
+
 	for {
 		if s.isClosed.Load() {
 			return
@@ -140,7 +142,7 @@ func (s *Server) handleConn(conn net.Conn) {
 			return
 		}
 
-		args, err := extractArgs(v)
+		args, err := extractArgs(v, argsBuf)
 		if err != nil {
 			log.Printf("Error RESP value line : %v", err)
 			err = resp.WriteValue(writer, resp.Value{Type: resp.Error, Bulk: []byte("ERR protocol error: RESP value line is Error")})
@@ -161,6 +163,13 @@ func (s *Server) handleConn(conn net.Conn) {
 		}
 
 		reply := s.handler(args)
+
+		argsBuf = args
+		clear(args)
+		if cap(argsBuf) > 64 {
+			argsBuf = make([][]byte, 0, 8)
+		}
+
 		err = resp.WriteValue(writer, reply)
 		if err != nil {
 			log.Printf("Error write RESP Value : %v", err)
@@ -179,7 +188,7 @@ func (s *Server) handleConn(conn net.Conn) {
 	}
 }
 
-func extractArgs(v resp.Value) ([][]byte, error) {
+func extractArgs(v resp.Value, dst [][]byte) ([][]byte, error) {
 	if v.Type != resp.Array {
 		return nil, errors.New("The Value is not Array")
 	} else if v.IsNull {
@@ -188,7 +197,7 @@ func extractArgs(v resp.Value) ([][]byte, error) {
 		return nil, errors.New("Size of Array is 0")
 	}
 
-	args := make([][]byte, 0, len(v.Array))
+	args := dst[:0]
 
 	for _, elem := range v.Array {
 		if elem.Type != resp.BulkString {
