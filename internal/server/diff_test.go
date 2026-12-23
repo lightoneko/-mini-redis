@@ -151,7 +151,7 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen mini-redis failed: %v", err)
 	}
-	st := store.NewSingleMapStore()
+	st := store.NewShardedStore()
 	router := command.NewRouter(st)
 	srv := server.NewServer(ln.Addr().String(), router.Execute)
 	done := make(chan struct{})
@@ -172,9 +172,10 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 	// Use an isolated prefix so we never collide with other keys in real Redis.
 	p := fmt.Sprintf("diff_%d_", time.Now().UnixNano())
 	k1, k2, k3, kEmpty, kBin, kUTF8 := p+"k1", p+"k2", p+"k3", p+"empty", p+"bin", p+"utf8"
+	kTTL1, kTTL2, kExp := p+"ttl1", p+"ttl2", p+"exp"
 	defer func() {
 		// Best-effort cleanup on real Redis.
-		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8})
+		_ = realCli.do(t, []string{"DEL", k1, k2, k3, kEmpty, kBin, kUTF8, kTTL1, kTTL2, kExp})
 	}()
 
 	cases := []struct {
@@ -223,6 +224,66 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 
 		{"unknown_cmd_no_args", []string{"NO_SUCH_CMD"}},
 		{"unknown_cmd_with_args", []string{"NO_SUCH_CMD", "arg1", "arg2"}},
+
+		// TTL / EXPIRE / PEXPIRE / PTTL / PERSIST differential checks.
+		{"ttl_missing", []string{"TTL", kTTL1}},
+		{"pttl_missing", []string{"PTTL", kTTL1}},
+		{"expire_missing", []string{"EXPIRE", kTTL1, "10"}},
+		{"pexpire_missing", []string{"PEXPIRE", kTTL1, "1000"}},
+		{"persist_missing", []string{"PERSIST", kTTL1}},
+
+		{"set_ex_zero_err", []string{"SET", kTTL1, "v", "EX", "0"}},
+		{"set_ex_neg_err", []string{"SET", kTTL1, "v", "EX", "-5"}},
+		{"set_px_zero_err", []string{"SET", kTTL1, "v", "PX", "0"}},
+		{"set_px_neg_err", []string{"SET", kTTL1, "v", "PX", "-10"}},
+		{"set_ex_not_int_err", []string{"SET", kTTL1, "v", "EX", "abc"}},
+		{"set_ex_overflow_err", []string{"SET", kTTL1, "v", "EX", "9223372036854775807"}},
+		{"set_ex_missing_val_err", []string{"SET", kTTL1, "v", "EX"}},
+		{"set_bad_option_err", []string{"SET", kTTL1, "v", "BOGUS", "10"}},
+
+		{"expire_no_arg_err", []string{"EXPIRE"}},
+		{"expire_one_arg_err", []string{"EXPIRE", kTTL1}},
+		{"expire_too_many_args_err", []string{"EXPIRE", kTTL1, "10", "20"}},
+		{"expire_bad_int_err", []string{"EXPIRE", kTTL1, "abc"}},
+		{"pexpire_no_arg_err", []string{"PEXPIRE"}},
+		{"pexpire_one_arg_err", []string{"PEXPIRE", kTTL1}},
+		{"pexpire_bad_int_err", []string{"PEXPIRE", kTTL1, "abc"}},
+		{"ttl_no_arg_err", []string{"TTL"}},
+		{"ttl_too_many_args_err", []string{"TTL", kTTL1, kTTL2}},
+		{"pttl_no_arg_err", []string{"PTTL"}},
+		{"pttl_too_many_args_err", []string{"PTTL", kTTL1, kTTL2}},
+		{"persist_no_arg_err", []string{"PERSIST"}},
+		{"persist_too_many_args_err", []string{"PERSIST", kTTL1, kTTL2}},
+
+		{"set_permanent_then_ttl", []string{"SET", kTTL1, "v1"}},
+		{"ttl_permanent", []string{"TTL", kTTL1}},
+		{"pttl_permanent", []string{"PTTL", kTTL1}},
+		{"persist_permanent", []string{"PERSIST", kTTL1}},
+
+		{"set_ex_lower_then_persist", []string{"SET", kTTL1, "v2", "ex", "60"}},
+		{"persist_with_ttl", []string{"PERSIST", kTTL1}},
+		{"ttl_after_persist", []string{"TTL", kTTL1}},
+		{"persist_second_time", []string{"PERSIST", kTTL1}},
+
+		{"set_px_lower_then_overwrite", []string{"SET", kTTL1, "v3", "px", "60000"}},
+		{"set_overwrite_clears_ttl", []string{"SET", kTTL1, "v4"}},
+		{"pttl_after_overwrite", []string{"PTTL", kTTL1}},
+
+		{"expire_zero_deletes", []string{"EXPIRE", kTTL1, "0"}},
+		{"get_after_expire_zero", []string{"GET", kTTL1}},
+		{"ttl_after_expire_zero", []string{"TTL", kTTL1}},
+
+		{"set_then_expire_neg", []string{"SET", kTTL2, "v"}},
+		{"expire_neg_deletes", []string{"EXPIRE", kTTL2, "-5"}},
+		{"exists_after_expire_neg", []string{"EXISTS", kTTL2}},
+
+		{"set_then_pexpire_zero", []string{"SET", kTTL2, "v"}},
+		{"pexpire_zero_deletes", []string{"PEXPIRE", kTTL2, "0"}},
+		{"get_after_pexpire_zero", []string{"GET", kTTL2}},
+
+		{"set_then_pexpire_neg", []string{"SET", kTTL2, "v"}},
+		{"pexpire_neg_deletes", []string{"PEXPIRE", kTTL2, "-10"}},
+		{"pttl_after_pexpire_neg", []string{"PTTL", kTTL2}},
 	}
 
 	var diffs int
@@ -252,6 +313,44 @@ func TestDiffAgainstRealRedis(t *testing.T) {
 				diffs++
 				t.Errorf("PIPELINE DIFF #%d (%q):\n  real-redis: %s\n  mini-redis: %s",
 					i+1, batch[i], formatRespValue(wants[i]), formatRespValue(gots[i]))
+			}
+		}
+	})
+
+	t.Run("ttl_real_expiration_after_px", func(t *testing.T) {
+		wantSet := realCli.do(t, []string{"SET", kExp, "ephemeral", "PX", "80"})
+		gotSet := miniCli.do(t, []string{"SET", kExp, "ephemeral", "PX", "80"})
+		if !valuesEqualStrict(wantSet, gotSet) {
+			diffs++
+			t.Errorf("DIFF on SET PX 80: real=%s mini=%s", formatRespValue(wantSet), formatRespValue(gotSet))
+		}
+
+		// Positive TTL range check before expiration.
+		wantPTTL := realCli.do(t, []string{"PTTL", kExp})
+		gotPTTL := miniCli.do(t, []string{"PTTL", kExp})
+		if wantPTTL.Type != resp.Integer || gotPTTL.Type != resp.Integer || gotPTTL.Int <= 0 || gotPTTL.Int > 80 {
+			diffs++
+			t.Errorf("DIFF on active PTTL: real=%s mini=%s", formatRespValue(wantPTTL), formatRespValue(gotPTTL))
+		}
+
+		time.Sleep(150 * time.Millisecond)
+
+		afterCases := [][]string{
+			{"GET", kExp},
+			{"EXISTS", kExp},
+			{"DEL", kExp},
+			{"TTL", kExp},
+			{"PTTL", kExp},
+			{"EXPIRE", kExp, "10"},
+			{"PERSIST", kExp},
+		}
+		for _, args := range afterCases {
+			want := realCli.do(t, args)
+			got := miniCli.do(t, args)
+			if !valuesEqualStrict(want, got) {
+				diffs++
+				t.Errorf("EXPIRED DIFF on %q:\n  real-redis: %s\n  mini-redis: %s",
+					args, formatRespValue(want), formatRespValue(got))
 			}
 		}
 	})

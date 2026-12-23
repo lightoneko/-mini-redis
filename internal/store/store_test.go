@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 func allStores() []struct {
@@ -15,7 +16,6 @@ func allStores() []struct {
 		name string
 		new  func() Store
 	}{
-		{name: "SingleMapStore", new: func() Store { return NewSingleMapStore() }},
 		{name: "ShardedStore", new: func() Store { return NewShardedStore() }},
 	}
 }
@@ -138,7 +138,7 @@ func TestShardedStoreDistribution(t *testing.T) {
 	nonEmpty := 0
 	minCount, maxCount := totalKeys, 0
 	for i := range s.shards {
-		n := len(s.shards[i].data)
+		n := len(s.shards[i].entry)
 		if n > 0 {
 			nonEmpty++
 		}
@@ -157,6 +157,155 @@ func TestShardedStoreDistribution(t *testing.T) {
 	if minCount < 80 || maxCount > 260 {
 		t.Fatalf("skewed shard distribution: min=%d, max=%d (avg=%.1f)", minCount, maxCount, float64(totalKeys)/float64(shardNum))
 	}
+}
+
+func TestStoreTTLAndLazyExpiration(t *testing.T) {
+	s := NewShardedStore()
+
+	// 1. Missing key semantics.
+	if got := s.PTTL("missing"); got != -2 {
+		t.Fatalf("PTTL(missing) = %d, want -2", got)
+	}
+	if s.Expire("missing", time.Second) {
+		t.Fatalf("Expire(missing) = true, want false")
+	}
+	if s.Expire("missing", 0) {
+		t.Fatalf("Expire(missing, 0) = true, want false")
+	}
+	if s.Persist("missing") {
+		t.Fatalf("Persist(missing) = true, want false")
+	}
+
+	// 2. Permanent key semantics.
+	s.Set("perm", []byte("v"))
+	if got := s.PTTL("perm"); got != -1 {
+		t.Fatalf("PTTL(perm) = %d, want -1", got)
+	}
+	if s.Persist("perm") {
+		t.Fatalf("Persist(perm) = true, want false (already has no TTL)")
+	}
+
+	// 3. SetWithTTL + overwrite with Set clears TTL.
+	s.SetWithTTL("over", []byte("v1"), 5*time.Second)
+	if pttl := s.PTTL("over"); pttl <= 0 || pttl > 5000 {
+		t.Fatalf("PTTL(over) = %d, want in (0, 5000]", pttl)
+	}
+	s.Set("over", []byte("v2"))
+	if pttl := s.PTTL("over"); pttl != -1 {
+		t.Fatalf("PTTL(over) after Set overwrite = %d, want -1", pttl)
+	}
+
+	// 4. Expire + Persist lifecycle.
+	if !s.Expire("perm", 80*time.Millisecond) {
+		t.Fatalf("Expire(perm) = false, want true")
+	}
+	if pttl := s.PTTL("perm"); pttl <= 0 || pttl > 80 {
+		t.Fatalf("PTTL(perm) after Expire = %d, want in (0, 80]", pttl)
+	}
+	if !s.Persist("perm") {
+		t.Fatalf("Persist(perm) = false, want true")
+	}
+	if s.Persist("perm") {
+		t.Fatalf("second Persist(perm) = true, want false")
+	}
+	if pttl := s.PTTL("perm"); pttl != -1 {
+		t.Fatalf("PTTL(perm) after Persist = %d, want -1", pttl)
+	}
+
+	// 5. Expire with ttl <= 0 immediately deletes existing key and returns true.
+	s.Set("z0", []byte("1"))
+	if !s.Expire("z0", 0) {
+		t.Fatalf("Expire(z0, 0) = false, want true")
+	}
+	if _, ok := s.Get("z0"); ok {
+		t.Fatalf("Get(z0) after Expire(0) = ok, want false")
+	}
+	s.Set("zneg", []byte("1"))
+	if !s.Expire("zneg", -5*time.Second) {
+		t.Fatalf("Expire(zneg, -5s) = false, want true")
+	}
+	if s.PTTL("zneg") != -2 {
+		t.Fatalf("PTTL(zneg) after Expire(-5s) != -2")
+	}
+
+	// 6. Lazy expiration across every entry point (Get, Exists, Del, PTTL, Expire, Persist).
+	keys := []string{"exp_get", "exp_exists", "exp_del", "exp_pttl", "exp_expire", "exp_persist"}
+	for _, k := range keys {
+		s.SetWithTTL(k, []byte("short"), 35*time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+
+	if val, ok := s.Get("exp_get"); ok || val != nil {
+		t.Fatalf("Get(expired) = (%q, %v), want (nil, false)", val, ok)
+	}
+	if n := s.Exists([]string{"exp_exists", "perm"}); n != 1 {
+		t.Fatalf("Exists(expired, perm) = %d, want 1", n)
+	}
+	if n := s.Del([]string{"exp_del"}); n != 0 {
+		t.Fatalf("Del(expired) = %d, want 0", n)
+	}
+	if pttl := s.PTTL("exp_pttl"); pttl != -2 {
+		t.Fatalf("PTTL(expired) = %d, want -2", pttl)
+	}
+	if s.Expire("exp_expire", time.Second) {
+		t.Fatalf("Expire(expired) = true, want false")
+	}
+	if s.Persist("exp_persist") {
+		t.Fatalf("Persist(expired) = true, want false")
+	}
+
+	// Confirm lazy deletion actually removed the expired entries from shard maps.
+	for _, k := range keys {
+		sh := &s.shards[hashStringToShard(k)]
+		sh.mu.RLock()
+		_, stillPresent := sh.entry[k]
+		sh.mu.RUnlock()
+		if stillPresent {
+			t.Fatalf("expired key %q was not lazily deleted from shard map", k)
+		}
+	}
+}
+
+func TestStoreTTLConcurrentAccess(t *testing.T) {
+	s := NewShardedStore()
+	const workers = 16
+	const ops = 400
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range ops {
+				k := fmt.Sprintf("hot:%d", (id*7+i)%16)
+				val := []byte(fmt.Sprintf("v-%d-%d", id, i))
+				switch i % 8 {
+				case 0:
+					s.Set(k, val)
+				case 1:
+					s.SetWithTTL(k, val, time.Duration((i%5)+1)*time.Millisecond)
+				case 2:
+					if got, ok := s.Get(k); ok && len(got) > 0 {
+						got[0] = 'X'
+					}
+				case 3:
+					_ = s.Exists([]string{k, "hot:0"})
+				case 4:
+					if pttl := s.PTTL(k); pttl < -2 {
+						t.Errorf("PTTL(%q) returned invalid negative value %d", k, pttl)
+						return
+					}
+				case 5:
+					_ = s.Expire(k, time.Duration((i%4)-1)*time.Millisecond)
+				case 6:
+					_ = s.Persist(k)
+				case 7:
+					_ = s.Del([]string{k})
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
 }
 
 func BenchmarkStoreParallelSet(b *testing.B) {
