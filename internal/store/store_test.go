@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -306,6 +307,125 @@ func TestStoreTTLConcurrentAccess(t *testing.T) {
 		}(w)
 	}
 	wg.Wait()
+}
+
+func TestStoreActiveExpireAndZeroLeak(t *testing.T) {
+	// Let any prior test goroutines settle before recording baseline.
+	runtime.GC()
+	time.Sleep(10 * time.Millisecond)
+	baseG := runtime.NumGoroutine()
+
+	s := NewShardedStore()
+	// Calling StartActiveExpire twice must only launch one background goroutine.
+	s.StartActiveExpire(10 * time.Millisecond)
+	s.StartActiveExpire(10 * time.Millisecond)
+
+	// Populate 3000 short-TTL keys across all 64 shards (including shard 63 with >16 rounds)
+	// plus permanent, overwritten, and persisted keys.
+	const expiringCount = 3000
+	for i := 0; i < expiringCount; i++ {
+		s.SetWithTTL(fmt.Sprintf("exp:%d", i), []byte("v"), 25*time.Millisecond)
+	}
+	for i := 0; i < 20; i++ {
+		s.Set(fmt.Sprintf("perm:%d", i), []byte("keep"))
+		kOver := fmt.Sprintf("over:%d", i)
+		s.SetWithTTL(kOver, []byte("tmp"), 25*time.Millisecond)
+		s.Set(kOver, []byte("keep"))
+		kPers := fmt.Sprintf("pers:%d", i)
+		s.SetWithTTL(kPers, []byte("tmp"), 25*time.Millisecond)
+		s.Persist(kPers)
+	}
+
+	// Never call Get/Exists on expiring keys; wait for background active expiration to clean them.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		totalEntries := 0
+		totalExpires := 0
+		for i := range s.shards {
+			s.shards[i].mu.RLock()
+			totalEntries += len(s.shards[i].entry)
+			totalExpires += len(s.shards[i].expires)
+			s.shards[i].mu.RUnlock()
+		}
+		if totalEntries == 60 && totalExpires == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			s.Close()
+			t.Fatalf("active expire did not clean up in time: entries=%d (want 60), expires=%d (want 0)", totalEntries, totalExpires)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	// Verify surviving permanent/overwritten/persisted keys are intact.
+	for i := 0; i < 20; i++ {
+		for _, prefix := range []string{"perm:", "over:", "pers:"} {
+			if val, ok := s.Get(fmt.Sprintf("%s%d", prefix, i)); !ok || string(val) != "keep" && string(val) != "tmp" {
+				s.Close()
+				t.Fatalf("surviving key %s%d lost or corrupted: (%q, %v)", prefix, i, val, ok)
+			}
+		}
+	}
+
+	// Close must be idempotent and leave zero leaked goroutines.
+	s.Close()
+	s.Close()
+
+	// Also verify Close on an unstarted store is safe.
+	unstarted := NewShardedStore()
+	unstarted.Close()
+
+	time.Sleep(20 * time.Millisecond)
+	afterG := runtime.NumGoroutine()
+	if afterG > baseG {
+		t.Fatalf("goroutine leak detected: before=%d, after=%d", baseG, afterG)
+	}
+}
+
+func TestStoreActiveExpireConcurrentStress(t *testing.T) {
+	s := NewShardedStore()
+	s.StartActiveExpire(2 * time.Millisecond)
+	defer s.Close()
+
+	// Seed shard 63 heavily so activeExpireLoop exercises >16 rounds on the last shard (wraparound check).
+	seededShard63 := 0
+	for i := 0; seededShard63 < 400; i++ {
+		k := fmt.Sprintf("s63:%d", i)
+		if hashStringToShard(k) == shardNum-1 {
+			s.SetWithTTL(k, []byte("x"), 5*time.Millisecond)
+			seededShard63++
+		}
+	}
+
+	const workers = 12
+	const ops = 300
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range ops {
+				k := fmt.Sprintf("mix:%d", (id*13+i)%64)
+				switch i % 6 {
+				case 0:
+					s.SetWithTTL(k, []byte("v"), time.Duration((i%4)+1)*time.Millisecond)
+				case 1:
+					s.Set(k, []byte("p"))
+				case 2:
+					_ = s.Del([]string{k})
+				case 3:
+					_, _ = s.Get(k)
+				case 4:
+					_ = s.Expire(k, 2*time.Millisecond)
+				case 5:
+					_ = s.Persist(k)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	// Give the active loop a couple ticks to finish sweeping shard 63.
+	time.Sleep(40 * time.Millisecond)
 }
 
 func BenchmarkStoreParallelSet(b *testing.B) {

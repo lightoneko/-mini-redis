@@ -126,7 +126,13 @@ func (r *Router) EXISTS(args [][]byte) resp.Value {
 
 func (r *Router) EXPIRE(args [][]byte) resp.Value {
 	if len(args) != 2 {
-		return wrongArgsErr("EXPIRE")
+		if len(args) < 2 {
+			return wrongArgsErr("EXPIRE")
+		}
+
+		if len(args) > 2 {
+			return resp.Value{Type: resp.Error, Bulk: []byte(("ERR Unsupported option " + string(args[2])))}
+		}
 	}
 
 	rInt, err := strconv.ParseInt(string(args[1]), 10, 64)
@@ -145,7 +151,13 @@ func (r *Router) EXPIRE(args [][]byte) resp.Value {
 
 func (r *Router) PEXPIRE(args [][]byte) resp.Value {
 	if len(args) != 2 {
-		return wrongArgsErr("PEXPIRE")
+		if len(args) < 2 {
+			return wrongArgsErr("PEXPIRE")
+		}
+
+		if len(args) > 2 {
+			return resp.Value{Type: resp.Error, Bulk: []byte(("ERR Unsupported option " + string(args[2])))}
+		}
 	}
 
 	rInt, err := strconv.ParseInt(string(args[1]), 10, 64)

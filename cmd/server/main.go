@@ -32,6 +32,7 @@ func main() {
 	}
 
 	st := store.NewShardedStore()
+	st.StartActiveExpire(100 * time.Millisecond)
 	router := command.NewRouter(st)
 
 	srv := server.NewServer(":6380", router.Execute)
@@ -63,6 +64,8 @@ func main() {
 				shutdownCancel()
 				log.Fatalf("server shutdown failed: %v", err)
 			}
+			st.Close()
+
 			log.Printf("server stopped gracefully %s", ctx.Err())
 		}
 	}
